@@ -1,0 +1,64 @@
+# Cursor Rules — Research Agent Project
+
+## Project Context
+Multi-agent research synthesis system using LangGraph + LangChain + ChromaDB.
+6 agents: Planner → Searcher → Memory → Summarizer → Critic → Writer.
+Critic can retry Searcher up to 3 times via conditional edges.
+
+## Language & Framework
+- Python ≥3.11, async/await everywhere
+- LangGraph for orchestration, LangChain for LLM abstractions
+- Pydantic v2 for data validation
+- ChromaDB for vector storage
+- Streamlit for UI
+
+## Code Style Rules
+- All agent functions: `async def <name>_node(state: ResearchState) -> Dict[str, Any]`
+- NEVER mutate state directly — always `return {**state, "field": value}`
+- ALWAYS use structured JSON output from LLM + Pydantic validation
+- Each agent only imports its own tools — NO cross-agent tool imports
+- Prompts go in `src/models/prompts.py`, NOT in agent files
+- Config values from `src/config.py`, NEVER hardcode
+- Use `logging.getLogger(__name__)` in every module, NOT `print()`
+- Error handling: try/except with logger.warning, return safe defaults
+- LLM calls: always use `tenacity` retry with exponential backoff
+
+## File Organization
+- `src/agents/` — 1 file per agent, only node function + imports
+- `src/graph/` — LangGraph wiring (state, workflow, conditions)
+- `src/tools/` — External API wrappers, pure functions
+- `src/models/` — Pydantic schemas + prompts (no business logic)
+- `src/ui/` — Streamlit app (imports graph, not agents directly)
+- `tests/test_agents/` — Unit tests with mocked LLM
+- `tests/test_tools/` — Integration tests with real APIs
+
+## Naming
+- Files: `snake_case.py`
+- Agent nodes: `<agent>_node()` (e.g., `planner_node`, `critic_node`)
+- Tools: `<verb>_<noun>()` (e.g., `search_arxiv`, `load_pdf`)
+- Conditions: `<agent>_routing()` (e.g., `critic_routing`)
+- Models: `PascalCase` (e.g., `Paper`, `PaperSummary`, `ResearchState`)
+- Constants: `UPPER_SNAKE_CASE` (e.g., `MAX_CRITIQUE_ITERATIONS`)
+
+## Import Order
+1. Standard library (json, logging, asyncio, typing)
+2. Third-party (langchain, pydantic, chromadb)
+3. Local (src.config, src.graph, src.models, src.tools)
+
+## Key Patterns
+- LLM factory: `from src.models.llm_factory import get_llm`
+- State access: `state["field_name"]` — read from shared ResearchState
+- Parallel tool calls: `asyncio.gather(*tasks, return_exceptions=True)`
+- Chroma ops: `collection.add()`, `collection.get()`, `collection.query()`
+
+## Anti-patterns (NEVER do)
+- `time.sleep()` — use `asyncio.sleep()`
+- Hardcode API keys
+- Agent importing another agent's tools
+- `state["field"] = value` (mutation)
+- Catching exceptions silently without logging
+- Writing prompts inside agent files
+- Calling LLM directly from `workflow.py`
+- Circular imports between agents
+- Using `print()` instead of `logger`
+- Returning raw LLM output without Pydantic validation

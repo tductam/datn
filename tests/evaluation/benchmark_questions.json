@@ -1,0 +1,14 @@
+[
+  {
+    "question": "What are the main approaches to reduce hallucination in LLMs?",
+    "reference_findings": [
+      "RLHF can reduce hallucination in many tasks",
+      "RAG grounds responses in retrieved evidence",
+      "Self-consistency and verifier pipelines can improve reliability"
+    ],
+    "reference_paper_ids": [
+      "arxiv:2203.02155",
+      "arxiv:2005.11401"
+    ]
+  }
+]

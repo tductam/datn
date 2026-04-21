@@ -1,0 +1,18 @@
+[
+  {
+    "topic": "RAG on PopQA",
+    "claim_a": {
+      "paper_id": "arxiv:2310.11511",
+      "metric": "accuracy",
+      "value": 88.3,
+      "dataset": "PopQA"
+    },
+    "claim_b": {
+      "paper_id": "s2:IRCoT",
+      "metric": "accuracy",
+      "value": 92.1,
+      "dataset": "PopQA"
+    },
+    "expected_severity": "low"
+  }
+]
