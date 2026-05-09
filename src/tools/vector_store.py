@@ -9,8 +9,16 @@ import chromadb
 from chromadb.api.models.Collection import Collection
 from chromadb.utils import embedding_functions
 
-from src.config import CHROMA_COLLECTION_NAME, CHROMA_PATH, OPENAI_API_KEY, ensure_runtime_paths
+from src.config import (
+    ARXIV_LOOKUP_MAX_VERSIONS,
+    CHROMA_COLLECTION_NAME,
+    CHROMA_PATH,
+    OPENAI_API_KEY,
+    ensure_runtime_paths,
+)
 from src.models.schemas import PaperSummary
+from src.tools.paper_ids import canonicalize_paper_id, expand_lookup_aliases
+from src.utils.errors import classify_error
 
 logger = logging.getLogger(__name__)
 
@@ -44,14 +52,16 @@ def get_collection() -> Collection:
             metadata={"hnsw:space": "cosine"},
         )
     except Exception as exc:
+        error_info = classify_error(exc, source="vector_store.get_collection")
         # Existing persisted collections may lock a different embedding function.
         # Fall back to opening the collection without overriding embedding config.
         if "Embedding function conflict" not in str(exc):
             raise
 
         logger.warning(
-            "Embedding function conflict for collection '%s'. Reusing persisted embedding configuration.",
+            "Embedding function conflict for collection '%s'. Reusing persisted embedding configuration. error=%s",
             CHROMA_COLLECTION_NAME,
+            error_info,
         )
         _collection = _client.get_or_create_collection(
             name=CHROMA_COLLECTION_NAME,
@@ -65,15 +75,16 @@ def get_collection() -> Collection:
 def embed_and_store(paper_id: str, summary: PaperSummary) -> None:
     """Store or update one paper summary document."""
     collection = get_collection()
+    canonical_id = canonicalize_paper_id(paper_id)
     payload = summary.model_dump_json()
     summary_year = summary.year if summary.year is not None else summary.processed_at.year
 
     try:
-        existing = collection.get(ids=[paper_id], include=[])
+        existing = collection.get(ids=[canonical_id], include=[])
         ids = existing.get("ids") or []
         if ids:
             collection.update(
-                ids=[paper_id],
+                ids=[canonical_id],
                 documents=[payload],
                 metadatas=[
                     {
@@ -85,7 +96,7 @@ def embed_and_store(paper_id: str, summary: PaperSummary) -> None:
             )
         else:
             collection.add(
-                ids=[paper_id],
+                ids=[canonical_id],
                 documents=[payload],
                 metadatas=[
                     {
@@ -95,9 +106,10 @@ def embed_and_store(paper_id: str, summary: PaperSummary) -> None:
                     }
                 ],
             )
-        logger.info("Stored summary for paper_id=%s", paper_id)
+        logger.info("Stored summary for paper_id=%s canonical_id=%s", paper_id, canonical_id)
     except Exception as exc:
-        logger.warning("Failed storing summary for paper_id=%s: %s", paper_id, exc)
+        error_info = classify_error(exc, source="vector_store.embed_and_store")
+        logger.warning("Failed storing summary for paper_id=%s: %s", paper_id, error_info)
 
 
 def get_existing_ids(paper_ids: List[str]) -> List[str]:
@@ -107,11 +119,26 @@ def get_existing_ids(paper_ids: List[str]) -> List[str]:
 
     try:
         collection = get_collection()
-        results = collection.get(ids=paper_ids, include=[])
+        canonical_ids = [canonicalize_paper_id(paper_id) for paper_id in paper_ids]
+        lookup_ids: list[str] = []
+        for canonical_id in canonical_ids:
+            lookup_ids.extend(expand_lookup_aliases(canonical_id, max_arxiv_versions=ARXIV_LOOKUP_MAX_VERSIONS))
+        lookup_ids = list(dict.fromkeys(lookup_ids))
+
+        results = collection.get(ids=lookup_ids, include=[])
         ids = results.get("ids") or []
-        return [paper_id for paper_id in ids if paper_id]
+        found_canonical = {canonicalize_paper_id(found_id) for found_id in ids if found_id}
+
+        output: list[str] = []
+        seen: set[str] = set()
+        for canonical_id in canonical_ids:
+            if canonical_id in found_canonical and canonical_id not in seen:
+                seen.add(canonical_id)
+                output.append(canonical_id)
+        return output
     except Exception as exc:
-        logger.warning("Failed checking existing ids: %s", exc)
+        error_info = classify_error(exc, source="vector_store.get_existing_ids")
+        logger.warning("Failed checking existing ids: %s", error_info)
         return []
 
 
@@ -119,20 +146,25 @@ def get_summary(paper_id: str) -> Optional[PaperSummary]:
     """Get one cached summary if present."""
     try:
         collection = get_collection()
-        results = collection.get(ids=[paper_id], include=["documents"])
-        docs = results.get("documents") or []
-        if not docs:
-            return None
+        canonical_id = canonicalize_paper_id(paper_id)
+        lookup_ids = expand_lookup_aliases(canonical_id, max_arxiv_versions=ARXIV_LOOKUP_MAX_VERSIONS)
+        for lookup_id in lookup_ids:
+            results = collection.get(ids=[lookup_id], include=["documents"])
+            docs = results.get("documents") or []
+            if not docs:
+                continue
 
-        first_doc = docs[0]
-        if isinstance(first_doc, list):
-            if not first_doc:
-                return None
-            first_doc = first_doc[0]
+            first_doc = docs[0]
+            if isinstance(first_doc, list):
+                if not first_doc:
+                    continue
+                first_doc = first_doc[0]
 
-        return PaperSummary.model_validate_json(first_doc)
+            return PaperSummary.model_validate_json(first_doc)
+        return None
     except Exception as exc:
-        logger.warning("Failed loading summary for paper_id=%s: %s", paper_id, exc)
+        error_info = classify_error(exc, source="vector_store.get_summary")
+        logger.warning("Failed loading summary for paper_id=%s: %s", paper_id, error_info)
         return None
 
 
@@ -153,5 +185,6 @@ def similarity_search(query: str, n_results: int = 5) -> List[PaperSummary]:
                 continue
         return output
     except Exception as exc:
-        logger.warning("Similarity search failed: %s", exc)
+        error_info = classify_error(exc, source="vector_store.similarity_search")
+        logger.warning("Similarity search failed: %s", error_info)
         return []

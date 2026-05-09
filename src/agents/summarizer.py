@@ -16,6 +16,8 @@ from src.models.prompts import SUMMARIZER_PROMPT
 from src.models.schemas import Paper, PaperSummary, ResearchConfig, SummarizerOutput
 from src.tools.pdf_loader import load_pdf
 from src.tools.vector_store import embed_and_store
+from src.utils.errors import classify_error
+from src.utils.metrics import initialize_run_metrics, record_summarizer_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +71,7 @@ async def _call_summarizer_llm(prompt: str) -> SummarizerOutput:
     return SummarizerOutput.model_validate(parsed)
 
 
-async def _summarize_one_paper(paper: Paper, question: str) -> PaperSummary:
+async def _summarize_one_paper(paper: Paper, question: str) -> tuple[PaperSummary, bool]:
     paper_text = paper.abstract
     if paper.pdf_url:
         extracted = await load_pdf(paper.pdf_url, max_pages=20)
@@ -85,10 +87,13 @@ async def _summarize_one_paper(paper: Paper, question: str) -> PaperSummary:
         paper_text=paper_text,
     )
 
+    fallback_used = False
     try:
         structured = await _call_summarizer_llm(prompt)
     except Exception as exc:
-        logger.warning("[Summarizer] Fallback used for %s: %s", paper.id, exc)
+        fallback_used = True
+        error_info = classify_error(exc, source="summarizer.llm")
+        logger.warning("[Summarizer] Fallback used for %s: %s", paper.id, error_info)
         structured = SummarizerOutput(
             relevance_score=_fallback_relevance_score(question, paper),
             key_findings=[paper.abstract[:280] or f"Unable to extract details for {paper.title}"],
@@ -114,16 +119,17 @@ async def _summarize_one_paper(paper: Paper, question: str) -> PaperSummary:
         # Caching summary enables memory-based dedup in future runs.
         await asyncio.to_thread(embed_and_store, paper.id, summary)
     except Exception as exc:
-        logger.warning("[Summarizer] Failed to cache summary for %s: %s", paper.id, exc)
+        error_info = classify_error(exc, source="summarizer.cache_store")
+        logger.warning("[Summarizer] Failed to cache summary for %s: %s", paper.id, error_info)
 
-    return summary
+    return summary, fallback_used
 
 
 async def _summarize_with_semaphore(
     semaphore: asyncio.Semaphore,
     paper: Paper,
     question: str,
-) -> PaperSummary:
+) -> tuple[PaperSummary, bool]:
     async with semaphore:
         return await _summarize_one_paper(paper, question)
 
@@ -131,6 +137,8 @@ async def _summarize_with_semaphore(
 async def summarizer_node(state: ResearchState) -> Dict[str, Any]:
     """Summarize new papers and merge them with already cached summaries."""
     logger.info("[Summarizer] Starting")
+    run_metrics = initialize_run_metrics(state.get("run_metrics"), research_question=state.get("research_question", ""))
+    error_details = list(state.get("error_details") or [])
 
     raw_config = state.get("config")
     _ = raw_config if isinstance(raw_config, ResearchConfig) else ResearchConfig.model_validate(raw_config or {})
@@ -141,7 +149,7 @@ async def summarizer_node(state: ResearchState) -> Dict[str, Any]:
 
     if not new_papers:
         logger.info("[Summarizer] No new papers to summarize")
-        return {"summaries": existing_summaries}
+        return {"summaries": existing_summaries, "run_metrics": run_metrics, "error_details": error_details}
 
     semaphore = asyncio.Semaphore(max(1, SUMMARIZER_MAX_CONCURRENCY))
     tasks = [_summarize_with_semaphore(semaphore, paper, question) for paper in new_papers]
@@ -149,21 +157,36 @@ async def summarizer_node(state: ResearchState) -> Dict[str, Any]:
 
     generated_summaries: List[PaperSummary] = []
     failure_count = 0
+    fallback_count = 0
     for result in results:
         if isinstance(result, Exception):
-            logger.warning("[Summarizer] Unhandled paper summarization error: %s", result)
+            error_info = classify_error(result, source="summarizer.gather")
+            logger.warning("[Summarizer] Unhandled paper summarization error: %s", error_info)
+            error_details.append(error_info)
             failure_count += 1
             continue
-        generated_summaries.append(result)
+        summary, fallback_used = result
+        generated_summaries.append(summary)
+        if fallback_used:
+            fallback_count += 1
+
+    record_summarizer_outcome(
+        run_metrics,
+        total=len(new_papers),
+        fallbacks=fallback_count + failure_count,
+    )
 
     merged = _merge_summaries(existing_summaries, generated_summaries)
     logger.info(
-        "[Summarizer] Done generated=%s failed=%s total=%s",
+        "[Summarizer] Done generated=%s failed=%s fallbacks=%s total=%s",
         len(generated_summaries),
         failure_count,
+        fallback_count,
         len(merged),
     )
     return {
         "summaries": merged,
+        "run_metrics": run_metrics,
+        "error_details": error_details,
         "error": f"Summarizer had {failure_count} unhandled failures" if failure_count else None,
     }

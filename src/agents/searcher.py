@@ -4,20 +4,40 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
+import time
 from typing import Any, Dict, Iterable, List
 
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from src.config import (
+    SEARCH_CACHE_MAX_ENTRIES,
+    SEARCH_CACHE_TTL_SECONDS,
+    SEARCHER_MAX_CONCURRENCY,
+    SEARCHER_MIN_RESULTS_PER_QUERY,
+)
 from src.graph.state import ResearchState
 from src.models.llm_factory import get_llm
 from src.models.parsing import parse_json_object
 from src.models.prompts import SEARCHER_RETRY_PROMPT
 from src.models.schemas import Paper, ResearchConfig, SearcherRetryOutput
 from src.tools.arxiv_tool import search_arxiv
+from src.tools.paper_ids import canonicalize_paper_id
 from src.tools.semantic_scholar import search_papers
+from src.utils.errors import classify_error
+from src.utils.metrics import (
+    initialize_run_metrics,
+    record_cache_lookup,
+    record_dedup,
+    record_provider_failure,
+    record_provider_request,
+    record_query_yield,
+)
+from src.utils.temporal import is_year_in_scope
 
 logger = logging.getLogger(__name__)
+_SEARCH_CACHE: dict[tuple[str, str, int, int], tuple[float, List[Paper]]] = {}
 
 _TOKEN_PATTERN = re.compile(r"[a-zA-Z0-9]+")
 _SEARCH_STOPWORDS = {
@@ -89,8 +109,15 @@ def _rerank_and_filter_papers(
         return papers[: config.max_papers]
 
     scored: List[tuple[float, Paper]] = []
+    question_year_from = state.get("question_year_from")
+    question_year_to = state.get("question_year_to")
+    temporal_explicit = bool(state.get("question_year_explicit"))
+
     for paper in papers:
         score = _paper_relevance_score(paper, keywords)
+        if temporal_explicit and not is_year_in_scope(paper.year, question_year_from, question_year_to):
+            # Keep but penalize out-of-scope papers so in-scope evidence dominates ranking.
+            score *= 0.35
         scored.append((score, paper))
 
     scored.sort(
@@ -118,16 +145,29 @@ def _rerank_and_filter_papers(
 
 
 def _deduplicate_papers(papers: Iterable[Paper]) -> List[Paper]:
-    seen_ids: set[str] = set()
-    unique: List[Paper] = []
-
+    best_by_id: dict[str, Paper] = {}
     for paper in papers:
-        if paper.id in seen_ids:
+        canonical_id = canonicalize_paper_id(paper.id)
+        normalized_paper = paper if paper.id == canonical_id else paper.model_copy(update={"id": canonical_id})
+        incumbent = best_by_id.get(canonical_id)
+        if incumbent is None:
+            best_by_id[canonical_id] = normalized_paper
             continue
-        seen_ids.add(paper.id)
-        unique.append(paper)
 
-    return unique
+        candidate_rank = (
+            normalized_paper.citation_count or 0,
+            len(normalized_paper.abstract or ""),
+            normalized_paper.year,
+        )
+        incumbent_rank = (
+            incumbent.citation_count or 0,
+            len(incumbent.abstract or ""),
+            incumbent.year,
+        )
+        if candidate_rank > incumbent_rank:
+            best_by_id[canonical_id] = normalized_paper
+
+    return list(best_by_id.values())
 
 
 @retry(stop=stop_after_attempt(2), wait=wait_exponential(multiplier=1, min=1, max=6), reraise=True)
@@ -159,9 +199,77 @@ async def _generate_targeted_queries(state: ResearchState, config: ResearchConfi
             queries.extend(item.queries[:3])
         return list(dict.fromkeys(q for q in queries if q.strip()))
     except Exception as exc:
-        logger.warning("[Searcher] Retry query generation failed, using fallback: %s", exc)
+        error_info = classify_error(exc, source="searcher.retry_query_llm")
+        logger.warning("[Searcher] Retry query generation failed, using fallback: %s", error_info)
         fallback = [f"{topic} {state.get('research_question', '')} {config.year_from}" for topic in low_confidence_topics]
         return list(dict.fromkeys(query.strip() for query in fallback if query.strip()))
+
+
+def _compute_per_query_limit(config: ResearchConfig, query_count: int, *, is_retry: bool) -> int:
+    if query_count <= 0:
+        return 0
+
+    # Build a broader candidate pool before reranking, especially for the first iteration.
+    multiplier = 4 if is_retry else 6
+    target_pool = max(config.max_papers, query_count * multiplier)
+    per_query = math.ceil(target_pool / (query_count * 2))
+    return max(SEARCHER_MIN_RESULTS_PER_QUERY, min(10, per_query))
+
+
+async def _search_source_with_cache(
+    source: str,
+    query: str,
+    limit: int,
+    year_from: int,
+) -> tuple[List[Paper], bool]:
+    cache_key = (source, query.strip().lower(), limit, year_from)
+    now_ts = time.monotonic()
+    cached = _SEARCH_CACHE.get(cache_key)
+    if cached is not None:
+        cached_at, payload = cached
+        if now_ts - cached_at <= max(0, SEARCH_CACHE_TTL_SECONDS):
+            return list(payload), True
+        _SEARCH_CACHE.pop(cache_key, None)
+
+    if source == "arxiv":
+        result = await search_arxiv(query=query, max_results=limit, year_from=year_from)
+    elif source == "semantic_scholar":
+        result = await search_papers(query=query, limit=limit, year_from=year_from)
+    else:
+        raise ValueError(f"Unknown search source: {source}")
+
+    if len(_SEARCH_CACHE) >= max(1, SEARCH_CACHE_MAX_ENTRIES):
+        oldest_key = min(_SEARCH_CACHE, key=lambda key: _SEARCH_CACHE[key][0])
+        _SEARCH_CACHE.pop(oldest_key, None)
+    _SEARCH_CACHE[cache_key] = (now_ts, list(result))
+    return result, False
+
+
+async def _search_task(
+    semaphore: asyncio.Semaphore,
+    source: str,
+    query: str,
+    limit: int,
+    year_from: int,
+) -> Dict[str, Any]:
+    async with semaphore:
+        try:
+            papers, cache_hit = await _search_source_with_cache(source=source, query=query, limit=limit, year_from=year_from)
+            return {
+                "source": source,
+                "query": query,
+                "papers": papers,
+                "cache_hit": cache_hit,
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "source": source,
+                "query": query,
+                "papers": [],
+                "cache_hit": False,
+                "error": classify_error(exc, source=f"searcher.{source}"),
+            }
 
 
 async def searcher_node(state: ResearchState) -> Dict[str, Any]:
@@ -170,6 +278,7 @@ async def searcher_node(state: ResearchState) -> Dict[str, Any]:
 
     raw_config = state.get("config")
     config = raw_config if isinstance(raw_config, ResearchConfig) else ResearchConfig.model_validate(raw_config or {})
+    run_metrics = initialize_run_metrics(state.get("run_metrics"), research_question=state.get("research_question", ""))
 
     if state.get("low_confidence_topics"):
         queries = await _generate_targeted_queries(state, config)
@@ -183,34 +292,62 @@ async def searcher_node(state: ResearchState) -> Dict[str, Any]:
         return {
             "raw_papers": [],
             "search_iterations": state.get("search_iterations", 0) + 1,
+            "run_metrics": run_metrics,
             "error": "No search queries available.",
         }
 
-    per_query_limit = max(1, config.max_papers // max(1, len(queries) * 2))
+    effective_year_from = max(config.year_from, state.get("question_year_from") or config.year_from)
+    per_query_limit = _compute_per_query_limit(
+        config=config,
+        query_count=len(queries),
+        is_retry=bool(state.get("low_confidence_topics")),
+    )
+    logger.info(
+        "[Searcher] Effective limits per_query=%s year_from=%s year_to=%s",
+        per_query_limit,
+        effective_year_from,
+        state.get("question_year_to"),
+    )
 
+    semaphore = asyncio.Semaphore(max(1, SEARCHER_MAX_CONCURRENCY))
     tasks = []
     for query in queries:
-        tasks.append(search_arxiv(query=query, max_results=per_query_limit, year_from=config.year_from))
-        tasks.append(search_papers(query=query, limit=per_query_limit, year_from=config.year_from))
+        record_provider_request(run_metrics, "arxiv")
+        record_provider_request(run_metrics, "semantic_scholar")
+        tasks.append(_search_task(semaphore, "arxiv", query, per_query_limit, effective_year_from))
+        tasks.append(_search_task(semaphore, "semantic_scholar", query, per_query_limit, effective_year_from))
 
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    results = await asyncio.gather(*tasks)
 
     collected: List[Paper] = []
-    errors: List[str] = []
+    errors: List[Dict[str, Any]] = []
 
     for result in results:
-        if isinstance(result, Exception):
-            errors.append(str(result))
-            continue
-        collected.extend(result)
+        source = result["source"]
+        query = result["query"]
+        papers = result["papers"]
+        cache_hit = bool(result["cache_hit"])
+        error_info = result["error"]
 
-    summarized_ids = {summary.paper_id for summary in (state.get("summaries") or [])}
+        record_cache_lookup(run_metrics, lookups=1, hits=1 if cache_hit else 0)
+        if error_info:
+            record_provider_failure(run_metrics, source=source, error_type=error_info["type"])
+            errors.append(error_info)
+            continue
+        record_query_yield(run_metrics, source=source, query=query, result_count=len(papers))
+        collected.extend(papers)
+
+    dedup_before = len(collected)
+    summarized_ids = {canonicalize_paper_id(summary.paper_id) for summary in (state.get("summaries") or [])}
     deduplicated = [paper for paper in _deduplicate_papers(collected) if paper.id not in summarized_ids]
+    record_dedup(run_metrics, before=dedup_before, after=len(deduplicated))
     filtered = _rerank_and_filter_papers(deduplicated, state, config)
 
     logger.info("[Searcher] Done papers=%s errors=%s", len(filtered), len(errors))
     return {
         "raw_papers": filtered,
         "search_iterations": state.get("search_iterations", 0) + 1,
+        "run_metrics": run_metrics,
+        "error_details": (state.get("error_details") or []) + errors,
         "error": f"Searcher had {len(errors)} tool errors" if errors and not filtered else None,
     }

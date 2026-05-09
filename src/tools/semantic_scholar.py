@@ -7,9 +7,12 @@ import logging
 from typing import List, Optional
 
 import requests
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential_jitter
 
 from src.config import SEMANTIC_SCHOLAR_API_KEY, SEMANTIC_SCHOLAR_BASE_URL
 from src.models.schemas import Paper, PaperSource
+from src.tools.paper_ids import canonicalize_paper_id
+from src.utils.errors import classify_error
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +31,34 @@ DEFAULT_FIELDS = [
 
 def _extract_paper_id(item: dict) -> str:
     external_ids = item.get("externalIds") or {}
-    value = external_ids.get("ArXiv") or external_ids.get("DOI") or item.get("paperId") or "unknown"
-    return f"s2:{value}"
+    doi = external_ids.get("DOI")
+    if doi:
+        return canonicalize_paper_id(f"doi:{doi}")
+
+    arxiv_id = external_ids.get("ArXiv")
+    if arxiv_id:
+        return canonicalize_paper_id(f"arxiv:{arxiv_id}")
+
+    paper_id = item.get("paperId") or "unknown"
+    return f"s2:{paper_id}"
 
 
+def _is_retryable_request_error(exc: BaseException) -> bool:
+    if not isinstance(exc, requests.RequestException):
+        return False
+
+    response = getattr(exc, "response", None)
+    if response is None:
+        return True
+    return response.status_code in {408, 425, 429, 500, 502, 503, 504}
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential_jitter(initial=1, max=8, jitter=1),
+    retry=retry_if_exception(_is_retryable_request_error),
+    reraise=True,
+)
 def _request_semantic_scholar(query: str, limit: int, fields: List[str]) -> List[dict]:
     headers = {}
     if SEMANTIC_SCHOLAR_API_KEY:
@@ -61,10 +88,12 @@ async def search_papers(
     try:
         raw_items = await asyncio.to_thread(_request_semantic_scholar, query, limit, selected_fields)
     except requests.RequestException as exc:
-        logger.warning("Semantic Scholar request failed for query='%s': %s", query, exc)
+        error_info = classify_error(exc, source="semantic_scholar.request")
+        logger.warning("Semantic Scholar request failed for query='%s': %s", query, error_info)
         return []
     except Exception as exc:
-        logger.warning("Semantic Scholar unexpected error for query='%s': %s", query, exc)
+        error_info = classify_error(exc, source="semantic_scholar.unexpected")
+        logger.warning("Semantic Scholar unexpected error for query='%s': %s", query, error_info)
         return []
 
     papers: List[Paper] = []

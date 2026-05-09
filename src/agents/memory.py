@@ -8,7 +8,10 @@ from typing import Any, Dict, List
 
 from src.graph.state import ResearchState
 from src.models.schemas import Paper, PaperSummary
+from src.tools.paper_ids import canonicalize_paper_id
 from src.tools.vector_store import get_existing_ids, get_summary
+from src.utils.errors import classify_error
+from src.utils.metrics import initialize_run_metrics, record_cache_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -17,9 +20,13 @@ def _normalize_papers(raw_papers: List[Any]) -> List[Paper]:
     papers: List[Paper] = []
     for item in raw_papers:
         if isinstance(item, Paper):
-            papers.append(item)
+            paper = item
         else:
-            papers.append(Paper.model_validate(item))
+            paper = Paper.model_validate(item)
+        canonical_id = canonicalize_paper_id(paper.id)
+        if canonical_id != paper.id:
+            paper = paper.model_copy(update={"id": canonical_id})
+        papers.append(paper)
     return papers
 
 
@@ -48,6 +55,8 @@ def _merge_summaries(existing: List[PaperSummary], incoming: List[PaperSummary])
 async def memory_check_node(state: ResearchState) -> Dict[str, Any]:
     """Check vector store cache and return new papers to summarize."""
     logger.info("[Memory] Starting")
+    run_metrics = initialize_run_metrics(state.get("run_metrics"), research_question=state.get("research_question", ""))
+    error_details = list(state.get("error_details") or [])
 
     raw_papers = _normalize_papers(state.get("raw_papers") or [])
     if not raw_papers:
@@ -56,6 +65,8 @@ async def memory_check_node(state: ResearchState) -> Dict[str, Any]:
             "new_papers": [],
             "already_processed": [],
             "summaries": _normalize_summaries(state.get("summaries") or []),
+            "run_metrics": run_metrics,
+            "error_details": error_details,
         }
 
     paper_ids = [paper.id for paper in raw_papers]
@@ -63,8 +74,12 @@ async def memory_check_node(state: ResearchState) -> Dict[str, Any]:
     try:
         existing_ids = await asyncio.to_thread(get_existing_ids, paper_ids)
     except Exception as exc:
-        logger.warning("[Memory] get_existing_ids failed, treating all as new: %s", exc)
+        error_info = classify_error(exc, source="memory.get_existing_ids")
+        logger.warning("[Memory] get_existing_ids failed, treating all as new: %s", error_info)
+        error_details.append(error_info)
         existing_ids = []
+
+    record_cache_lookup(run_metrics, lookups=len(paper_ids), hits=len(existing_ids))
 
     existing_set = set(existing_ids)
     new_papers = [paper for paper in raw_papers if paper.id not in existing_set]
@@ -74,7 +89,9 @@ async def memory_check_node(state: ResearchState) -> Dict[str, Any]:
         try:
             summary = await asyncio.to_thread(get_summary, paper_id)
         except Exception as exc:
-            logger.warning("[Memory] get_summary failed for %s: %s", paper_id, exc)
+            error_info = classify_error(exc, source="memory.get_summary")
+            logger.warning("[Memory] get_summary failed for %s: %s", paper_id, error_info)
+            error_details.append(error_info)
             summary = None
 
         if summary is not None:
@@ -93,4 +110,6 @@ async def memory_check_node(state: ResearchState) -> Dict[str, Any]:
         "new_papers": new_papers,
         "already_processed": existing_ids,
         "summaries": merged_summaries,
+        "run_metrics": run_metrics,
+        "error_details": error_details,
     }

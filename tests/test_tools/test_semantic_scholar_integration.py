@@ -19,5 +19,5 @@ async def test_semantic_scholar_live_search_returns_structured_data():
     if not papers:
         pytest.skip("Semantic Scholar returned no results; service may be unavailable or rate-limited")
 
-    assert all(paper.id.startswith("s2:") for paper in papers)
+    assert all(paper.id.startswith(("s2:", "arxiv:", "doi:")) for paper in papers)
     assert all(paper.abstract for paper in papers)

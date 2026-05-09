@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from src.models.schemas import Paper, PaperSource, PaperSummary
+from src.models.schemas import Claim, Paper, PaperSource, PaperSummary
 
 
 def test_paper_creation():
@@ -39,3 +39,17 @@ def test_paper_summary_roundtrip(sample_summaries):
     restored = PaperSummary.model_validate_json(data)
     assert restored.paper_id == summary.paper_id
     assert restored.relevance_score == summary.relevance_score
+
+
+def test_claim_accepts_composite_percentage_string_values():
+    claim = Claim(
+        text="Class distribution is 47.8%, 43.3%, 6.1%",
+        metric="ratio",
+        value="47.8%, 43.3%, 6.1%",
+        dataset="DatasetX",
+        confidence="high",
+    )
+
+    assert claim.value is None
+    assert claim.value_candidates == [0.478, 0.433, 0.061]
+    assert claim.value_raw == "47.8%, 43.3%, 6.1%"

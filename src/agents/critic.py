@@ -10,12 +10,14 @@ from typing import Any, Dict, List
 
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from src.config import MAX_CRITIQUE_ITERATIONS, MIN_RELEVANCE_THRESHOLD
+from src.config import CRITIC_APPROVAL_MIN_CONFIDENCE, MAX_CRITIQUE_ITERATIONS, MIN_RELEVANCE_THRESHOLD
 from src.graph.state import ResearchState
 from src.models.llm_factory import get_llm
 from src.models.parsing import parse_json_object
 from src.models.prompts import CRITIC_PROMPT
 from src.models.schemas import Claim, Contradiction, CriticOutput, PaperSummary
+from src.utils.errors import classify_error
+from src.utils.metrics import initialize_run_metrics, set_approval_reason
 
 logger = logging.getLogger(__name__)
 
@@ -58,13 +60,20 @@ def _assess_coverage(subtopics: List[str], summaries: List[PaperSummary]) -> Lis
 
 
 def _value_delta(c1: Claim, c2: Claim) -> float:
-    if c1.value is None or c2.value is None:
+    values_1 = [c1.value] if c1.value is not None else list(c1.value_candidates)
+    values_2 = [c2.value] if c2.value is not None else list(c2.value_candidates)
+    if not values_1 or not values_2:
         return 0.0
-    diff = abs(c1.value - c2.value)
-    # If values are ratios, normalize to percentage points.
-    if max(abs(c1.value), abs(c2.value)) <= 1.0:
-        return diff * 100
-    return diff
+
+    max_delta = 0.0
+    for value_1 in values_1:
+        for value_2 in values_2:
+            diff = abs(value_1 - value_2)
+            # If values are ratios, normalize to percentage points.
+            if max(abs(value_1), abs(value_2)) <= 1.0:
+                diff *= 100
+            max_delta = max(max_delta, diff)
+    return max_delta
 
 
 def _detect_contradictions(summaries: List[PaperSummary]) -> List[Contradiction]:
@@ -81,7 +90,9 @@ def _detect_contradictions(summaries: List[PaperSummary]) -> List[Contradiction]
                     continue
                 if claim_a.dataset.lower() != claim_b.dataset.lower():
                     continue
-                if claim_a.value is None or claim_b.value is None:
+                values_a = [claim_a.value] if claim_a.value is not None else list(claim_a.value_candidates)
+                values_b = [claim_b.value] if claim_b.value is not None else list(claim_b.value_candidates)
+                if not values_a or not values_b:
                     continue
 
                 delta = _value_delta(claim_a, claim_b)
@@ -177,6 +188,8 @@ async def critic_node(state: ResearchState) -> Dict[str, Any]:
     current_iteration = state.get("critique_iterations", 0)
     next_iteration = current_iteration + 1
     logger.info("[Critic] Starting iteration=%s", next_iteration)
+    run_metrics = initialize_run_metrics(state.get("run_metrics"), research_question=state.get("research_question", ""))
+    error_details = list(state.get("error_details") or [])
 
     subtopics = state.get("subtopics") or []
     summaries = _normalize_summaries(state.get("summaries") or [])
@@ -201,7 +214,9 @@ async def critic_node(state: ResearchState) -> Dict[str, Any]:
             confidence_score = llm_output.confidence_score
             critique_summary = llm_output.critique_summary
         except Exception as exc:
-            logger.warning("[Critic] LLM failed, using algorithmic fallback: %s", exc)
+            error_info = classify_error(exc, source="critic.llm")
+            logger.warning("[Critic] LLM failed, using algorithmic fallback: %s", error_info)
+            error_details.append(error_info)
             contradictions = _detect_contradictions(summaries)
             low_confidence_topics = _assess_coverage(subtopics, summaries)
             confidence_score = _compute_confidence(subtopics, low_confidence_topics, summaries, contradictions)
@@ -212,21 +227,39 @@ async def critic_node(state: ResearchState) -> Dict[str, Any]:
         confidence_score = 0.0
         critique_summary = "No summaries available yet."
 
-    critic_approved = not low_confidence_topics and bool(summaries)
-    if next_iteration >= MAX_CRITIQUE_ITERATIONS:
-        critic_approved = True
+    approved_by_quality = (
+        bool(summaries)
+        and not low_confidence_topics
+        and confidence_score >= CRITIC_APPROVAL_MIN_CONFIDENCE
+    )
+    terminated_by_max_iter = next_iteration >= MAX_CRITIQUE_ITERATIONS
+    critic_approved = approved_by_quality
+    set_approval_reason(
+        run_metrics,
+        approved_by_quality=approved_by_quality,
+        terminated_by_max_iter=terminated_by_max_iter,
+        low_confidence_topics=low_confidence_topics,
+        confidence_score=confidence_score,
+    )
 
     logger.info(
-        "[Critic] Done approved=%s low_conf_topics=%s contradictions=%s",
+        "[Critic] Done approved=%s quality_approved=%s terminated_by_max_iter=%s low_conf_topics=%s contradictions=%s confidence=%.2f",
         critic_approved,
+        approved_by_quality,
+        terminated_by_max_iter,
         len(low_confidence_topics),
         len(contradictions),
+        confidence_score,
     )
     return {
         "contradictions": contradictions,
         "low_confidence_topics": low_confidence_topics,
         "critic_approved": critic_approved,
+        "approved_by_quality": approved_by_quality,
+        "terminated_by_max_iter": terminated_by_max_iter,
         "critique_iterations": next_iteration,
         "confidence_score": confidence_score,
         "critique_summary": critique_summary,
+        "run_metrics": run_metrics,
+        "error_details": error_details,
     }

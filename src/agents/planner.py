@@ -12,6 +12,9 @@ from src.models.llm_factory import get_llm
 from src.models.parsing import parse_json_object
 from src.models.prompts import PLANNER_PROMPT
 from src.models.schemas import PlannerOutput, ResearchConfig
+from src.utils.errors import classify_error
+from src.utils.metrics import initialize_run_metrics
+from src.utils.temporal import parse_temporal_constraints
 
 logger = logging.getLogger(__name__)
 
@@ -66,12 +69,22 @@ async def planner_node(state: ResearchState) -> Dict[str, Any]:
     raw_config = state.get("config")
     config = raw_config if isinstance(raw_config, ResearchConfig) else ResearchConfig.model_validate(raw_config or {})
     question = (state.get("research_question") or "").strip()
+    run_metrics = initialize_run_metrics(state.get("run_metrics"), research_question=question)
+    temporal_constraints = parse_temporal_constraints(question, config.year_from)
+    error_details = list(state.get("error_details") or [])
 
     if not question:
         logger.warning("[Planner] Missing research question")
         return {
             "subtopics": [],
             "search_queries": [],
+            "question_year_from": temporal_constraints["year_from"],
+            "question_year_to": temporal_constraints["year_to"],
+            "question_year_explicit": temporal_constraints["explicit"],
+            "question_year_strict": temporal_constraints["strict"],
+            "question_year_source": temporal_constraints["source"],
+            "run_metrics": run_metrics,
+            "error_details": error_details,
             "error": "Research question is required.",
         }
 
@@ -86,19 +99,31 @@ async def planner_node(state: ResearchState) -> Dict[str, Any]:
     try:
         planner_output = await _call_planner_llm(prompt)
     except Exception as exc:
-        logger.warning("[Planner] LLM failed, using fallback plan: %s", exc)
+        error_info = classify_error(exc, source="planner.llm")
+        logger.warning("[Planner] LLM failed, using fallback plan: %s", error_info)
+        error_details.append(error_info)
         planner_output = _build_fallback_plan(question, config)
-        error = f"Planner fallback used: {exc}"
+        error = f"Planner fallback used: {error_info}"
 
     logger.info(
-        "[Planner] Done subtopics=%s queries=%s",
+        "[Planner] Done subtopics=%s queries=%s temporal=(%s,%s) explicit=%s",
         len(planner_output.subtopics),
         len(planner_output.search_queries),
+        temporal_constraints["year_from"],
+        temporal_constraints["year_to"],
+        temporal_constraints["explicit"],
     )
     return {
         "subtopics": planner_output.subtopics,
         "search_queries": planner_output.search_queries,
+        "question_year_from": temporal_constraints["year_from"],
+        "question_year_to": temporal_constraints["year_to"],
+        "question_year_explicit": temporal_constraints["explicit"],
+        "question_year_strict": temporal_constraints["strict"],
+        "question_year_source": temporal_constraints["source"],
         "search_iterations": state.get("search_iterations", 0),
         "critique_iterations": state.get("critique_iterations", 0),
+        "run_metrics": run_metrics,
+        "error_details": error_details,
         "error": error,
     }

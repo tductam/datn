@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import List, Literal, Optional
+import re
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -44,6 +45,8 @@ class Claim(BaseModel):
     text: str
     metric: Optional[str] = None
     value: Optional[float] = None
+    value_candidates: List[float] = Field(default_factory=list)
+    value_raw: Optional[str] = None
     dataset: Optional[str] = None
     confidence: Literal["high", "medium", "low"] = "medium"
 
@@ -56,6 +59,53 @@ class Claim(BaseModel):
             updated["text"] = updated.pop("claim")
             return updated
         return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_numeric_value(cls, data: object) -> object:
+        """Normalize heterogeneous claim value formats into numeric fields."""
+        if not isinstance(data, dict):
+            return data
+
+        updated = dict(data)
+        raw_value = updated.get("value")
+        if raw_value is None:
+            return updated
+
+        scalar: Optional[float] = None
+        candidates: List[float] = []
+        raw_text: Optional[str] = None
+
+        def _extract_numeric_values(raw_text: str) -> List[float]:
+            numbers = re.findall(r"-?\d+(?:\.\d+)?", raw_text)
+            values = [float(number) for number in numbers]
+            if "%" in raw_text:
+                return [value / 100.0 for value in values]
+            return values
+
+        if isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+            scalar = float(raw_value)
+        elif isinstance(raw_value, list):
+            for item in raw_value:
+                if isinstance(item, (int, float)) and not isinstance(item, bool):
+                    candidates.append(float(item))
+                elif isinstance(item, str):
+                    candidates.extend(_extract_numeric_values(item))
+            if len(candidates) == 1:
+                scalar = candidates[0]
+            raw_text = str(raw_value)
+        elif isinstance(raw_value, str):
+            candidates = _extract_numeric_values(raw_value)
+            if len(candidates) == 1:
+                scalar = candidates[0]
+            raw_text = raw_value
+
+        updated["value"] = scalar
+        if candidates and not updated.get("value_candidates"):
+            updated["value_candidates"] = candidates
+        if raw_text and not updated.get("value_raw"):
+            updated["value_raw"] = raw_text
+        return updated
 
 
 class PaperSummary(BaseModel):
@@ -107,6 +157,8 @@ class Report(BaseModel):
     papers_analyzed: int
     confidence_score: float = Field(ge=0.0, le=1.0)
     generated_at: datetime = Field(default_factory=datetime.now)
+    temporal_scope: Dict[str, Any] = Field(default_factory=dict)
+    run_metrics: Dict[str, Any] = Field(default_factory=dict)
     raw_markdown: str
 
 

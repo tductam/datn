@@ -5,8 +5,9 @@ __pycache__/
 *.pyd
 *.so
 .pytest_cache/
-.coverage
+.coveragerc
 htmlcov/
+pytest.ini
 
 # Virtual environments
 .venv/
@@ -19,6 +20,7 @@ env/
 # Runtime data
 data/chroma/
 data/metadata.db
+data/metrics
 
 # Editor
 .vscode/

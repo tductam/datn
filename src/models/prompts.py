@@ -145,11 +145,11 @@ List any subtopics with insufficient coverage in "low_confidence_topics".
 ## 3. APPROVAL DECISION
 Set critic_approved to TRUE only if:
 - ALL subtopics have adequate coverage (>=2 relevant papers each)
-- OR this is iteration 3 (max retries reached - approve with available evidence)
+- AND confidence_score >= 0.70
 
 Set critic_approved to FALSE if:
 - Any subtopic has <2 papers with relevance >0.7
-- AND this is NOT iteration 3
+- OR confidence_score < 0.70
 
 Output ONLY valid JSON:
 {{
@@ -175,8 +175,17 @@ Be strict but fair. Only flag genuine contradictions, not different aspects of t
 WRITER_PROMPT = """You are an expert research report writer. Synthesize analyzed papers into a structured report.
 
 Research question: {research_question}
+Detected language of the user's question: {report_language}
 Total papers analyzed: {total_papers}
 Overall confidence score: {confidence_score}
+Approval mode from Critic: {approval_mode}
+Low-confidence topics from Critic: {low_confidence_topics_json}
+Temporal scope stats: {temporal_scope_json}
+
+Critical language requirement:
+- You MUST write the final report in the EXACT SAME LANGUAGE as the user's research_question.
+- Do not switch to English unless the research_question is in English.
+- Keep section headings and explanatory text in that same language.
 
 Paper summaries:
 {summaries_json}
@@ -199,6 +208,10 @@ Write a Markdown report using this structure:
 
 ## Research Gaps
 
+## Evidence Quality Notice
+
+## Temporal Scope Coverage
+
 ## Annotated Bibliography
 | # | Paper | Year | Key Contribution | Relevance |
 |---|-------|------|-------------------|-----------|
@@ -210,7 +223,7 @@ Guidelines:
 - ALWAYS cite specific papers when making claims
 - Do NOT introduce information not present in the summaries
 - Highlight consensus and disagreements explicitly
-- Use clear, professional academic English
+- Use clear, professional academic writing in the SAME language as the research question
 - Make the Executive Summary standalone (someone should understand the key points just from reading it)
 - Each Key Finding section MUST synthesize evidence from at least 2 different papers when possible
 - If evidence is sparse (only 1-2 high-relevance papers), explicitly acknowledge this limitation

@@ -7,7 +7,7 @@ import concurrent.futures
 import logging
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
 import streamlit as st
 
@@ -81,7 +81,10 @@ def _merge_graph_update(final_state: Dict[str, Any], update: Dict[str, Any]) -> 
             final_state.update(node_output)
 
 
-async def _run_workflow(state: Dict[str, Any]):
+async def _run_workflow(
+    state: Dict[str, Any],
+    on_update: Callable[[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]], None] | None = None,
+):
     graph = st.session_state.workflow_graph
     events: List[Dict[str, Any]] = []
     final_state: Dict[str, Any] = dict(state)
@@ -89,6 +92,8 @@ async def _run_workflow(state: Dict[str, Any]):
     async for update in graph.astream(state, stream_mode="updates"):
         events.append(update)
         _merge_graph_update(final_state, update)
+        if on_update is not None:
+            on_update(update, events, final_state)
 
     return final_state, events
 
@@ -129,6 +134,11 @@ def _build_initial_state(question: str, config: ResearchConfig) -> Dict[str, Any
         "config": config,
         "subtopics": [],
         "search_queries": [],
+        "question_year_from": config.year_from,
+        "question_year_to": None,
+        "question_year_explicit": False,
+        "question_year_strict": False,
+        "question_year_source": "config_default",
         "raw_papers": [],
         "search_iterations": 0,
         "already_processed": [],
@@ -137,17 +147,21 @@ def _build_initial_state(question: str, config: ResearchConfig) -> Dict[str, Any
         "contradictions": [],
         "low_confidence_topics": [],
         "critic_approved": False,
+        "approved_by_quality": False,
+        "terminated_by_max_iter": False,
         "critique_iterations": 0,
         "confidence_score": 0.0,
         "critique_summary": "",
         "final_report": None,
+        "run_metrics": {},
+        "error_details": [],
         "messages": [],
         "error": None,
     }
 
 
 def _render_status(events: List[Dict[str, Any]]) -> None:
-    st.subheader("Live Agent Status")
+    st.subheader("Workflow Event Trace")
     if not events:
         st.info("No workflow events yet.")
         return
@@ -163,6 +177,35 @@ def _render_status(events: List[Dict[str, Any]]) -> None:
         for node_name, node_output in event.items():
             details = _summarize_node_output(node_output)
             st.write(f"{idx}. {node_name}: {details}")
+
+
+def _build_live_node_summary(events: List[Dict[str, Any]]) -> str:
+    run_counts = {node: 0 for node in NODE_ORDER}
+    for event in events:
+        for node_name in event:
+            if node_name in run_counts:
+                run_counts[node_name] += 1
+
+    lines: List[str] = []
+    for node_name in NODE_ORDER:
+        count = run_counts[node_name]
+        if count == 0:
+            lines.append(f"- {node_name}: pending")
+        elif count == 1:
+            lines.append(f"- {node_name}: completed")
+        else:
+            lines.append(f"- {node_name}: completed ({count} runs)")
+
+    return "\n".join(lines)
+
+
+def _build_live_event_log(events: List[Dict[str, Any]], max_lines: int = 12) -> str:
+    lines: List[str] = []
+    for idx, event in enumerate(events, start=1):
+        for node_name, node_output in event.items():
+            lines.append(f"{idx}. {node_name}: {_summarize_node_output(node_output)}")
+
+    return "\n".join(lines[-max_lines:])
 
 
 def _render_report(report: Report | None) -> None:
@@ -238,8 +281,41 @@ def main() -> None:
         )
         initial_state = _build_initial_state(question, config)
 
+        st.subheader("Live Agent Progress")
+        live_progress_bar = st.progress(0.0, text="Starting workflow...")
+        live_node_status = st.empty()
+        live_event_status = st.empty()
+        seen_nodes: set[str] = set()
+
+        def _on_workflow_update(
+            update: Dict[str, Any],
+            events: List[Dict[str, Any]],
+            _: Dict[str, Any],
+        ) -> None:
+            seen_nodes.update(node_name for node_name in update if node_name in NODE_ORDER)
+            completed_nodes = len(seen_nodes)
+            latest_nodes = ", ".join(update.keys())
+            live_progress_bar.progress(
+                completed_nodes / len(NODE_ORDER),
+                text=f"Completed nodes: {completed_nodes}/{len(NODE_ORDER)} | Latest: {latest_nodes}",
+            )
+            live_node_status.markdown(_build_live_node_summary(events))
+            live_event_status.code(_build_live_event_log(events), language="text")
+
         with st.spinner("Running multi-agent workflow..."):
-            final_state, events = _run_async_safely(_run_workflow(initial_state))
+            final_state, events = _run_async_safely(_run_workflow(initial_state, on_update=_on_workflow_update))
+
+        completed_nodes = len({node for event in events for node in event if node in NODE_ORDER})
+        if completed_nodes >= len(NODE_ORDER):
+            live_progress_bar.progress(1.0, text="Workflow completed")
+        else:
+            live_progress_bar.progress(
+                completed_nodes / len(NODE_ORDER),
+                text=f"Workflow stopped early at {completed_nodes}/{len(NODE_ORDER)} nodes",
+            )
+        live_node_status.markdown(_build_live_node_summary(events))
+        if events:
+            live_event_status.code(_build_live_event_log(events, max_lines=20), language="text")
 
         _render_status(events)
         _render_papers_and_contradictions(final_state)
